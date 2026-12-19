@@ -795,6 +795,70 @@ export async function played({ id }) {
   });
 }
 
+const elrcTagRe = /<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>/g;
+
+function parseElrcMs(minutes, seconds, frac) {
+  const ms = frac ? parseInt(frac.padEnd(3, "0").slice(0, 3), 10) : 0;
+  return (parseInt(minutes, 10) * 60 + parseInt(seconds, 10)) * 1000 + ms;
+}
+
+function formatLrcStamp(ms) {
+  const clamped = Math.max(0, Math.round(Number.isFinite(ms) ? ms : 0));
+  const minutes = Math.floor(clamped / 60000);
+  const seconds = Math.floor((clamped % 60000) / 1000);
+  const millis = clamped % 1000;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+}
+
+// 解析增强型 LRC（ELRC）行内 <mm:ss.xx> 逐字时间轴；普通 LRC 保持原样返回
+function parseLyricLine(rawText, lineStart, nextLineStart) {
+  const sourceText = String(rawText || "").replace(/[\r\n]+$/, "");
+  elrcTagRe.lastIndex = 0;
+  const tags = [];
+  let m;
+  while ((m = elrcTagRe.exec(sourceText)) !== null) {
+    tags.push({
+      index: m.index,
+      endIndex: m.index + m[0].length,
+      ms: parseElrcMs(m[1], m[2], m[3]),
+    });
+  }
+  if (!tags.length) {
+    return { start: lineStart, text: sourceText };
+  }
+
+  const words = [];
+  const lead = sourceText.slice(0, tags[0].index);
+  if (lead.trim()) {
+    const word = { start: lineStart, text: lead };
+    if (tags[0].ms >= lineStart) word.end = tags[0].ms;
+    words.push(word);
+  }
+  for (let i = 0; i < tags.length; i++) {
+    const segStart = tags[i].endIndex;
+    const segEnd = i + 1 < tags.length ? tags[i + 1].index : sourceText.length;
+    const segText = sourceText.slice(segStart, segEnd);
+    if (!segText) continue;
+    const start = tags[i].ms;
+    const end = i + 1 < tags.length ? tags[i + 1].ms : nextLineStart;
+    const word = { start, text: segText };
+    if (typeof end === "number" && end >= start) word.end = end;
+    words.push(word);
+  }
+
+  const text = words.map((w) => w.text).join("").trim();
+  const start = Number.isFinite(lineStart) ? lineStart : (words.length ? words[0].start : 0);
+  const line = { start, text };
+  const trailingMs = tags[tags.length - 1].ms;
+  if (text && trailingMs >= start && trailingMs > (words.length ? words[words.length - 1].start : start)) {
+    line.end = trailingMs;
+  } else if (text && words.length && typeof words[words.length - 1].end === "number") {
+    line.end = words[words.length - 1].end;
+  }
+  if (text && words.length) line.words = words;
+  return line;
+}
+
 // Emby 把内嵌歌词和同名 .lrc 当成字幕流，用字幕接口取 JSON 格式的时间轴
 export async function lyrics({ id }) {
   try {
@@ -804,18 +868,24 @@ export async function lyrics({ id }) {
     });
     const source = (item?.MediaSources || [])[0];
     const subs = (source?.MediaStreams || []).filter((s) => s.Type === "Subtitle");
-    const sub = subs.find((s) => /lyric/i.test(s.Title || "")) || subs[0];
+    const sub =
+      subs.find((s) => s.IsExternal && /^lrc$/i.test(s.Codec || "")) ||
+      subs.find((s) => /lyric/i.test(s.Title || "")) ||
+      subs[0];
     if (!source || !sub) return {};
     const r = await api(
       `/Videos/${encodeURIComponent(id)}/${encodeURIComponent(source.Id)}/Subtitles/${sub.Index}/Stream.js`,
     );
     const events = r?.TrackEvents;
     if (!Array.isArray(events) || !events.length) return {};
-    const lines = events.map((l) => ({
-      start: typeof l.StartPositionTicks === "number" ? Math.max(0, Math.round(l.StartPositionTicks / 10000)) : 0,
-      text: l.Text || "",
-    }));
-    return { lines };
+    const starts = events.map((l) =>
+      typeof l.StartPositionTicks === "number" ? Math.max(0, Math.round(l.StartPositionTicks / 10000)) : 0,
+    );
+    const lrc = events
+      .map((l, i) => `[${formatLrcStamp(starts[i])}]${String(l.Text || "").replace(/[\r\n]+$/, "")}`)
+      .join("\n");
+    const lines = events.map((l, i) => parseLyricLine(l.Text, starts[i], starts[i + 1]));
+    return { lrc, lines };
   } catch (e) {
     if (e.code === "signIn" || e.code === "setup") throw e;
     return {};
